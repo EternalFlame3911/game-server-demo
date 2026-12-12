@@ -14,35 +14,147 @@
 ## MVP 范围
 - 卡池：N 种卡牌按权重随机；单抽/十连；硬保底计数（阈值触发最高稀有度）
 - 编队：从已有卡牌选 ≤6 张
-- 模拟作战：服务端自动结算（战力聚合 + 随机扰动），产出胜负与积分
+- 模拟作战：PvP 服务端自动结算（双方战力聚合 + 随机扰动），产出胜负与积分
 - 赛季与排行榜：积分写入 Redis ZSET，Top 50；赛季支持手动重置
 
 明确不做：WebSocket 长连接、帧同步、真实战斗逻辑、bcrypt（用 hashlib 加盐替代）、容器化部署。
 
 ## 数据模型
-六张表：`users / cards / user_cards / gacha_logs / seasons / battle_results`
-- 联合索引：`gacha_logs(user_id, created_at)`
-- 外键：`user_cards → users, cards`
-- DDL / 字段定义：待补
+全局：`ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`。
 
-## API 清单
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| POST | /register | 注册，用户名唯一约束（IntegrityError → 409） |
-| POST | /gacha | 抽卡，body: count=1\|10，单事务 |
-| GET | /cards/me | 我的卡牌 |
-| POST | /battle | 模拟作战结算 |
-| GET | /leaderboard | ZREVRANGE Top50 + ZREVRANK 我的排名 |
-| GET | /cards | 公共卡牌列表（Redis 缓存） |
+```sql
+CREATE TABLE users (
+    user_id    BIGINT       NOT NULL AUTO_INCREMENT,
+    username   VARCHAR(64)  NOT NULL,
+    password   VARCHAR(128) NOT NULL,                -- 加盐哈希非明文；sha256 hex 64 字符 + 盐
+    resource   INT          NOT NULL DEFAULT 1000,  -- 抽卡货币，1 资源 = 1 抽
+    created_at DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id),
+    UNIQUE KEY uk_username (username)               -- 业务不允许重名；并发重复由 DB 约束挡住
+);
+
+CREATE TABLE cards (
+    card_id   BIGINT      NOT NULL AUTO_INCREMENT,
+    card_name VARCHAR(64) NOT NULL,
+    rarity    TINYINT     NOT NULL,                 -- 1..3 档；类别用整数，索引更小
+    power     INT         NOT NULL,                 -- 战力，作战结算输入
+    weight    INT         NOT NULL,                 -- 抽卡权重，gacha 按权重随机
+    PRIMARY KEY (card_id),
+    UNIQUE KEY uk_card_name (card_name)
+);
+
+CREATE TABLE user_cards (
+    id          BIGINT   NOT NULL AUTO_INCREMENT,
+    user_id     BIGINT   NOT NULL,
+    card_id     BIGINT   NOT NULL,
+    acquired_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),                               -- 方案 B：每次获得插一行，自增主键
+    KEY idx_user (user_id),                         -- 服务 GET /cards/me 按用户查持有
+    FOREIGN KEY (user_id) REFERENCES users(user_id),
+    FOREIGN KEY (card_id) REFERENCES cards(card_id)
+);
+
+CREATE TABLE gacha_logs (
+    gacha_id   BIGINT   NOT NULL AUTO_INCREMENT,
+    user_id    BIGINT   NOT NULL,
+    card_id    BIGINT   NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (gacha_id),
+    KEY idx_user_time (user_id, created_at),        -- 服务"某用户抽卡历史按时间倒序"；EXPLAIN 演示素材
+    FOREIGN KEY (user_id) REFERENCES users(user_id),
+    FOREIGN KEY (card_id) REFERENCES cards(card_id)
+);
+
+CREATE TABLE seasons (
+    season_id   BIGINT      NOT NULL AUTO_INCREMENT,
+    season_name VARCHAR(64) NOT NULL,
+    status      VARCHAR(8)  NOT NULL DEFAULT 'active',  -- active/closed；重置 = 旧赛季 closed + 新建 active
+    PRIMARY KEY (season_id),
+    UNIQUE KEY uk_season_name (season_name)
+);
+
+CREATE TABLE battle_results (
+    battle_id   BIGINT   NOT NULL AUTO_INCREMENT,
+    season_id   BIGINT   NOT NULL,
+    user_a_id   BIGINT   NOT NULL,
+    user_b_id   BIGINT   NOT NULL,
+    deck_a      JSON     NOT NULL,                  -- 阵容快照（≤6 卡 id 数组），只读不查
+    deck_b      JSON     NOT NULL,
+    winner_id   BIGINT   NULL,                      -- 平局为 NULL
+    score_delta INT      NOT NULL DEFAULT 0,        -- 胜者积分增量，排行榜数据源
+    created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (battle_id),
+    FOREIGN KEY (season_id)  REFERENCES seasons(season_id),
+    FOREIGN KEY (user_a_id)  REFERENCES users(user_id),
+    FOREIGN KEY (user_b_id)  REFERENCES users(user_id),
+    FOREIGN KEY (winner_id)  REFERENCES users(user_id)
+);
+```
+
+设计拍板：
+- 抽卡货币：1 资源 = 1 抽，注册默认 1000
+- user_cards 采用方案 B（每次获得一行），保留获得记录
+- 作战为 PvP：user_a/user_b 双列；阵容快照用 JSON（只读不查，MVP 从简）
+- 十连抽写 10 行 gacha_logs（每卡一行），日志粒度细、便于复盘保底
+
+## 接口契约
+统一错误格式：`{"detail": "<message>"}`（FastAPI HTTPException 默认）。状态码语义：422=Pydantic 校验失败，400=业务参数非法，404=资源不存在，409=唯一约束冲突。
+
+### POST /register
+- 入参(body)：username str 1..64；password str 8..64
+- 201：`{"user_id": int, "username": str}`
+- 409：username 已存在（UNIQUE 抛 IntegrityError 转换）
+- 副作用：INSERT users（resource=1000；password=salt$sha256(salt+password)）；Redis HSET user:names user_id→username
+- 事务：单 INSERT，隐式
+
+### POST /gacha
+- 入参(body)：user_id int；count int ∈ {1,10}
+- 200：`{"user_id": int, "resource_left": int, "pity": int, "cards": [{"card_id","card_name","rarity"}...]}`
+- 404：user 不存在；400：resource < count（资源不足）
+- 副作用：UPDATE users.resource -= count；INSERT user_cards ×count；INSERT gacha_logs ×count；提交后 Redis INCR pity:{user_id}（触发保底则 DEL 重置）
+- 事务：MySQL 部分单事务（扣资源+持卡+日志同生共死）；Redis INCR 置于 DB 提交之后——Redis 不参与 MySQL 事务，若先写 Redis 再回滚会留脏计数；保底事实源为 gacha_logs，Redis 计数丢失可回源重算
+
+### GET /cards/me
+- 入参(query)：user_id int（MVP 无认证，user_id 走 query）
+- 200：`{"cards": [{"card_id","card_name","rarity","power","count"}...]}`
+- 404：user 不存在
+- 副作用：只读；SELECT user_cards JOIN cards GROUP BY card_id 聚合 count
+
+### POST /battle
+- 入参(body)：user_a_id、user_b_id int；deck_a、deck_b list[int] 长度 1..6 且均为该用户持有
+- 200：`{"battle_id": int, "winner_id": int|null, "score_delta": int}`
+- 404：user 不存在；400：a==b / 阵容含非持有卡 / 长度非法
+- 结算：双方 deck 战力求和 + 随机扰动，高者胜；平局 winner_id=null
+- 副作用：INSERT battle_results；提交后 Redis ZINCRBY season:{season_id}:board winner_id += score_delta
+- 事务：DB INSERT 单事务；Redis 置于提交后
+
+### GET /leaderboard
+- 入参(query)：user_id 可选（查自己排名）
+- 200：`{"top": [{"user_id","username","score"}...≤50], "my_rank": int|null}`
+- 副作用：只读 Redis；ZREVRANGE_WITHSCORES 0 49 取 Top50，ZREVRANK 取排名，username 由 HASH user:names 回填
+
+### GET /cards
+- 入参：无
+- 200：`{"cards": [{"card_id","card_name","rarity","power","weight"}...]}`
+- 副作用：读 Redis `cards:pool:v1`；未命中回源 SELECT cards 并 SETEX 回填
 
 ## 缓存设计
-- 缓存对象 / key 命名 / TTL / 失效策略：待补
-- 一致性策略：先更 DB 再删缓存（cache-aside）
+| 对象 | key | TTL | 写入时机 | 失效时机 | 未命中回源 |
+|---|---|---|---|---|---|
+| 公共卡池 | `cards:pool:v1` | 3600s | 首次读 SETEX 回填 | 卡池变更时 DEL | SELECT cards |
+| 用户名映射 | `user:names`（HASH） | 无 | register 时 HSET | 不失效 | HGET 未命中回源 users |
+| 赛季排行榜 | `season:{season_id}:board`（ZSET） | 无 | battle 提交后 ZINCRBY | 赛季重置时 DEL | 不回源（Redis 为榜的事实源） |
+| 保底计数 | `pity:{user_id}`（STRING） | 无 | gacha 提交后 INCR | 触发保底 DEL / 赛季重置 DEL | 回源 gacha_logs 按 user 聚合重算 |
+
+一致性策略：cache-aside，**先更 DB 再 DEL 缓存**。先删缓存再更 DB 会在并发读时把旧值回填；直接更新缓存在并发写时留脏值。TTL 3600 兜底防永久脏，卡池静态故长 TTL 命中率高。
+
+排行榜用 ZSET 而非 MySQL `ORDER BY`：ZSET 插入 O(logN)、取 Top K O(logN+K)；MySQL 实时全表排序 O(N logN) 且随数据量线性恶化。
+保底计数用 INCR 而非"读-改-写"：INCR 单命令原子，并发抽卡不丢更新；读-改-写在两请求交错时会覆盖彼此计数。
 
 ## 关键设计点
-1. 抽卡单事务：扣资源、写 user_cards、写 gacha_logs、更新保底计数四步同生共死；中途异常整体回滚
+1. 抽卡单事务：扣资源、写 user_cards、写 gacha_logs 三步同生共死，中途异常整体回滚；Redis 保底计数在 DB 提交后 INCR（Redis 不参与 MySQL 事务）
 2. 排行榜用 Redis ZSET 而非 MySQL `ORDER BY`：ZSET 插入 O(logN)，MySQL 实时全表排序不可扩展
-3. 保底计数 Redis INCR 原子递增；Redis 故障时的保底数据来源与恢复策略：待补
+3. 保底计数 Redis INCR 原子递增；事实源为 gacha_logs——Redis 故障/丢失时按 user 聚合 gacha_logs 重算 pity，故保底不丢
 
 ## 启动步骤
 待补
