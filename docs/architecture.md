@@ -112,9 +112,9 @@ CREATE TABLE battle_results (
 
 ### POST /gacha
 - 入参(body)：user_id int；count int ∈ {1,10}
-- 200：`{"user_id": int, "resource_left": int, "pity": int, "cards": [{"card_id","card_name","rarity"}...]}`（`pity` 待补：Redis 保底接入后提供）
+- 200：`{"user_id": int, "resource_left": int, "pity": int, "cards": [{"card_id","card_name","rarity"}...]}`
 - 404：user 不存在；400：resource < count（资源不足）
-- 副作用：UPDATE users.resource -= count；INSERT user_cards ×count；INSERT gacha_logs ×count；提交后 Redis INCR pity:{user_id}（触发保底则 DEL 重置）
+- 副作用：UPDATE users.resource -= count；INSERT user_cards ×count；INSERT gacha_logs ×count；提交后更新 Redis `pity:{user_id}`——触发保底则 DEL 后 INCRBY 本批残留计数，未触发则 INCRBY count
 - 事务：MySQL 部分单事务（扣资源+持卡+日志同生共死）；Redis INCR 置于 DB 提交之后——Redis 不参与 MySQL 事务，若先写 Redis 再回滚会留脏计数；保底事实源为 gacha_logs，Redis 计数丢失可回源重算
 
 ### GET /cards/me
@@ -126,19 +126,19 @@ CREATE TABLE battle_results (
 ### POST /battle
 - 入参(body)：user_a_id、user_b_id int；deck_a、deck_b list[int] 长度 1..6 且均为该用户持有
 - 200：`{"battle_id": int, "winner_id": int|null, "score_delta": int}`
-- 404：user 不存在；400：a==b / 阵容含非持有卡 / 长度非法
-- 结算：双方 deck 战力求和 + 随机扰动，高者胜；平局 winner_id=null
+- 422：deck 长度不在 1..6（Pydantic 在进函数体前拦下）；404：user 不存在；400：a==b / 阵容内重复卡 / 阵容含非持有卡
+- 结算：双方 deck 战力求和 × `uniform(0.9, 1.1)` 扰动，高者胜；胜者 `score_delta=25`，平局 `winner_id=null`、`score_delta=0`
 - 副作用：INSERT battle_results；提交后 Redis ZINCRBY season:{season_id}:board winner_id += score_delta
 - 事务：DB INSERT 单事务；Redis 置于提交后
 
 ### GET /leaderboard
 - 入参(query)：user_id 可选（查自己排名）
-- 200：`{"top": [{"user_id","username","score"}...≤50], "my_rank": int|null}`
-- 副作用：只读 Redis；ZREVRANGE_WITHSCORES 0 49 取 Top50，ZREVRANK 取排名，username 由 HASH user:names 回填
+- 200：`{"season_id": int, "top": [{"user_id","username","score"}...≤50], "my_rank": int|null}`
+- 副作用：先查 DB 取 active season，再只读 Redis；ZREVRANGE WITHSCORES 0 49 取 Top50，ZREVRANK 取排名（+1 转为 1-based，未上榜为 null），username 用 HMGET 一次批量回填（避免 50 次 HGET 往返）
 
 ### GET /cards
 - 入参：无
-- 200：`{"cards": [{"card_id","card_name","rarity","power","weight"}...]}`
+- 200：`{"cards": [{"card_id","card_name","rarity","power","weight"}...], "source": "cache"|"db"}`
 - 副作用：读 Redis `cards:pool:v1`；未命中回源 SELECT cards 并 SETEX 回填
 
 ## 缓存设计
@@ -147,7 +147,7 @@ CREATE TABLE battle_results (
 | 公共卡池 | `cards:pool:v1` | 3600s | 首次读 SETEX 回填 | 卡池变更时 DEL | SELECT cards |
 | 用户名映射 | `user:names`（HASH） | 无 | register 时 HSET | 不失效 | HGET 未命中回源 users |
 | 赛季排行榜 | `season:{season_id}:board`（ZSET） | 无 | battle 提交后 ZINCRBY | 赛季重置时 DEL | 不回源（Redis 为榜的事实源） |
-| 保底计数 | `pity:{user_id}`（STRING） | 无 | gacha 提交后 INCR | 触发保底 DEL / 赛季重置 DEL | 回源 gacha_logs 按 user 聚合重算 |
+| 保底计数 | `pity:{user_id}`（STRING） | 无 | gacha 提交后 INCRBY；触发保底 DEL 后 INCRBY 残留计数 | 赛季重置 DEL | 回源 gacha_logs 按 user 聚合重算 |
 
 一致性策略：cache-aside，**先更 DB 再 DEL 缓存**。先删缓存再更 DB 会在并发读时把旧值回填；直接更新缓存在并发写时留脏值。TTL 3600 兜底防永久脏，卡池静态故长 TTL 命中率高。
 
@@ -155,9 +155,12 @@ CREATE TABLE battle_results (
 保底计数用 INCR 而非"读-改-写"：INCR 单命令原子，并发抽卡不丢更新；读-改-写在两请求交错时会覆盖彼此计数。
 
 ## 关键设计点
-1. 抽卡单事务：扣资源、写 user_cards、写 gacha_logs 三步同生共死，中途异常整体回滚；Redis 保底计数在 DB 提交后 INCR（Redis 不参与 MySQL 事务）
+1. 抽卡单事务：扣资源、写 user_cards、写 gacha_logs 三步同生共死，中途异常整体回滚；Redis 写在 DB 提交之后（Redis 不参与 MySQL 事务）
 2. 排行榜用 Redis ZSET 而非 MySQL `ORDER BY`：ZSET 插入 O(logN)，MySQL 实时全表排序不可扩展
-3. 保底计数 Redis INCR 原子递增；事实源为 gacha_logs——Redis 故障/丢失时按 user 聚合 gacha_logs 重算 pity，故保底不丢
+3. 保底计数用 INCRBY 而非覆盖写 SET：INCRBY 单命令原子，不会覆盖并发请求的增量；事实源为 gacha_logs——Redis 故障/丢失时按 user 聚合 gacha_logs 重算 pity，故保底不丢
+4. 硬保底：`pity` 达阈值（`PITY_THRESHOLD`）的那一抽强制从最高稀有度池中随机，计数归零；阈值取低值便于观测触发
+5. 已知局限：请求内先 GET `pity` 再于提交后 INCRBY，属"读-算-写"分离；同一用户并发抽卡时保底可能晚触发。修法为 Lua 脚本或 WATCH/MULTI 把检查与递增打包为原子操作
+6. 已知局限：`users.resource` 扣减在 Python 侧做减法，并发下会少扣（超卖）。修法为 `UPDATE users SET resource = resource - :n WHERE user_id = :id AND resource >= :n` 后判 `rowcount`
 
 ## 启动步骤
 ```bash
