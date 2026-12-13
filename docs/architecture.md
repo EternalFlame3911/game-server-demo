@@ -112,7 +112,7 @@ CREATE TABLE battle_results (
 
 ### POST /gacha
 - 入参(body)：user_id int；count int ∈ {1,10}
-- 200：`{"user_id": int, "resource_left": int, "pity": int, "cards": [{"card_id","card_name","rarity"}...]}`
+- 200：`{"user_id": int, "resource_left": int, "pity": int, "cards": [{"card_id","card_name","rarity"}...]}`（`pity` 待补：Redis 保底接入后提供）
 - 404：user 不存在；400：resource < count（资源不足）
 - 副作用：UPDATE users.resource -= count；INSERT user_cards ×count；INSERT gacha_logs ×count；提交后 Redis INCR pity:{user_id}（触发保底则 DEL 重置）
 - 事务：MySQL 部分单事务（扣资源+持卡+日志同生共死）；Redis INCR 置于 DB 提交之后——Redis 不参与 MySQL 事务，若先写 Redis 再回滚会留脏计数；保底事实源为 gacha_logs，Redis 计数丢失可回源重算
