@@ -113,9 +113,10 @@ CREATE TABLE battle_results (
 ### POST /gacha
 - 入参(body)：user_id int；count int ∈ {1,10}
 - 200：`{"user_id": int, "resource_left": int, "pity": int, "cards": [{"card_id","card_name","rarity"}...]}`
-- 404：user 不存在；400：resource < count（资源不足）
-- 副作用：UPDATE users.resource -= count；INSERT user_cards ×count；INSERT gacha_logs ×count；提交后更新 Redis `pity:{user_id}`——触发保底则 DEL 后 INCRBY 本批残留计数，未触发则 INCRBY count
+- 404：user 不存在；400：resource < count（资源不足，由原子扣减的 `rowcount=0` 判定）
+- 副作用：条件式原子扣减 `UPDATE users SET resource = resource - count WHERE user_id = ? AND resource >= count`，`rowcount=0` 即回滚并返回 400；INSERT user_cards ×count；INSERT gacha_logs ×count；提交后更新 Redis `pity:{user_id}`——触发保底则 DEL 后 INCRBY 本批残留计数，未触发则 INCRBY count
 - 事务：MySQL 部分单事务（扣资源+持卡+日志同生共死）；Redis INCR 置于 DB 提交之后——Redis 不参与 MySQL 事务，若先写 Redis 再回滚会留脏计数；保底事实源为 gacha_logs，Redis 计数丢失可回源重算
+- `resource_left` 在扣减后、提交前读回（此时仍持有该行 X 锁，其他事务改不动），返回的是本次请求自己的余额；若等 `commit()` 后再读 ORM 属性，行锁已释放，读到的可能是别的事务写入的值——实测 5 个并发单抽（余额 10）时返回过 `5,6,7,8,8`，缺 9 重 8，尽管最终余额与发卡数都正确
 
 ### GET /cards/me
 - 入参(query)：user_id int（MVP 无认证，user_id 走 query）
@@ -181,7 +182,8 @@ CREATE TABLE battle_results (
 3. 保底计数用 INCRBY 而非覆盖写 SET：INCRBY 单命令原子，不会覆盖并发请求的增量；事实源为 gacha_logs——Redis 故障/丢失时按 user 聚合 gacha_logs 重算 pity，故保底不丢
 4. 硬保底：`pity` 达阈值（`PITY_THRESHOLD`）的那一抽强制从最高稀有度池中随机，计数归零；阈值取低值便于观测触发
 5. 已知局限：请求内先 GET `pity` 再于提交后 INCRBY，属"读-算-写"分离；同一用户并发抽卡时保底可能晚触发。修法为 Lua 脚本或 WATCH/MULTI 把检查与递增打包为原子操作
-6. 已知局限：`users.resource` 扣减在 Python 侧做减法，并发下会少扣（超卖）。修法为 `UPDATE users SET resource = resource - :n WHERE user_id = :id AND resource >= :n` 后判 `rowcount`
+6. 资源扣减用条件式原子 UPDATE：`UPDATE users SET resource = resource - :n WHERE user_id = :id AND resource >= :n` 后判 `rowcount`。Python 侧 `user.resource -= n` 是"读-算-写"：并发请求各自读到同一余额、各自算出同一结果、各自写回绝对值，后写者覆盖前写者，表现为发了卡却少扣资源（实测 5 个并发单抽、余额 10，扣减后仍为 9，发出 4 张卡）。判定条件写进 WHERE 后，扣减与校验由 InnoDB 在持行锁期间一次完成，并发下要么按序扣减成功，要么 `rowcount=0` 返回 400
+7. 该 UPDATE 同时是事务的第一个写操作，锁获取顺序因此全局统一为 `users`(X) → `user_cards` → `gacha_logs`。修改前 ORM 在 `commit()` 时刷出语句，实际顺序是先插子表再 UPDATE 父表：子表 INSERT 的外键检查会在父行 `users` 上加 S 锁，随后父表 UPDATE 要 X 锁，两个并发事务各持 S 各等 X 即成环，InnoDB 回滚其一，报 `(1213, 'Deadlock found when trying to get lock')` 并冒泡成 500。`SHOW ENGINE INNODB STATUS` 的 LATEST DETECTED DEADLOCK 段可直接读到"双方均 hold `index PRIMARY of users` lock mode S、waiting lock_mode X"
 
 ## 启动步骤
 ```bash

@@ -7,7 +7,7 @@ from typing import Literal
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -60,19 +60,29 @@ def gacha(req: GachaRequest, db: Session = Depends(get_db)):
     user = db.get(User, req.user_id)
     if user is None:
         raise HTTPException(status_code=404, detail="user not found")
-    if user.resource < req.count:
-        raise HTTPException(status_code=400, detail="insufficient resource")
 
     pool = list(db.scalars(select(Card)))
     if not pool:
         raise HTTPException(status_code=500, detail="card pool not seeded")
+
+    # 判定与扣减在同一条 UPDATE 内完成：并发下后来者要么读到扣减后的值，要么 rowcount=0，
+    # 不会把陈旧值写回（少扣）；users 行也因此成为事务的第一个锁，避免与后续 INSERT 形成锁环
+    deducted = db.execute(
+        update(User)
+        .where(User.user_id == req.user_id, User.resource >= req.count)
+        .values(resource=User.resource - req.count)
+    ).rowcount
+    if not deducted:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="insufficient resource")
+    # 持行锁期间读回余额：等提交后再读，行锁已释放，可能拿到别的事务写入的值
+    resource_left = db.scalar(select(User.resource).where(User.user_id == req.user_id))
 
     pity_key = f"pity:{user.user_id}"
     pity_before = int(redis_client.get(pity_key) or 0)
     top_pool = [c for c in pool if c.rarity == max(card.rarity for card in pool)]
     drawn, pity, triggered = apply_pity(draw(pool, req.count), top_pool, pity_before, PITY_THRESHOLD)
 
-    user.resource -= req.count
     for card in drawn:
         db.add(UserCard(user_id=user.user_id, card_id=card.card_id))
         db.add(GachaLog(user_id=user.user_id, card_id=card.card_id))
@@ -89,7 +99,7 @@ def gacha(req: GachaRequest, db: Session = Depends(get_db)):
 
     return {
         "user_id": user.user_id,
-        "resource_left": user.resource,
+        "resource_left": resource_left,
         "pity": pity,
         "cards": [
             {"card_id": c.card_id, "card_name": c.card_name, "rarity": c.rarity} for c in drawn
