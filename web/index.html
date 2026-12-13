@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>game-server-demo</title>
+</head>
+<body>
+    <h1>赛季制卡牌模拟服务端</h1>
+    <button id="btn">调用 /health</button>
+    <pre id="out"></pre>
+    <script>
+        document.getElementById("btn").onclick = async () => {
+            const res = await fetch("/health");
+            const data = await res.json();
+            document.getElementById("out").textContent = JSON.stringify(data);
+        };
+    </script>
+</body>
+</html>
