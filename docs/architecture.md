@@ -96,6 +96,9 @@ CREATE TABLE battle_results (
 - user_cards 采用方案 B（每次获得一行），保留获得记录
 - 作战为 PvP：user_a/user_b 双列；阵容快照用 JSON（只读不查，MVP 从简）
 - 十连抽写 10 行 gacha_logs（每卡一行），日志粒度细、便于复盘保底
+- 默认值一律放 DB 侧（`server_default`），手写 SQL 插入同样生效；ORM 侧 `default` 只在经 ORM 插入时生效
+- 唯一约束显式命名（`uk_username` / `uk_card_name` / `uk_season_name`），便于 EXPLAIN 输出与索引名对应
+- MySQL 会为每个外键自动创建索引（如 `gacha_logs` 实际多出 `KEY card_id`），上述 DDL 未显式写出
 
 ## 接口契约
 统一错误格式：`{"detail": "<message>"}`（FastAPI HTTPException 默认）。状态码语义：422=Pydantic 校验失败，400=业务参数非法，404=资源不存在，409=唯一约束冲突。
@@ -157,4 +160,9 @@ CREATE TABLE battle_results (
 3. 保底计数 Redis INCR 原子递增；事实源为 gacha_logs——Redis 故障/丢失时按 user 聚合 gacha_logs 重算 pity，故保底不丢
 
 ## 启动步骤
-待补
+```bash
+source venv/Scripts/activate        # Git Bash；新终端均需执行
+uvicorn app.main:app --reload       # 仓库根目录执行
+```
+- 静态页：http://127.0.0.1:8000
+- Swagger 文档：http://127.0.0.1:8000/docs
