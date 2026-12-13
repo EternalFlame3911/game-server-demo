@@ -215,7 +215,8 @@ def leaderboard(db: Session = Depends(get_db), user_id: int | None = None):
         raise HTTPException(status_code=500, detail="no active season")
     key = f"season:{season.season_id}:board"
     raw = redis_client.zrevrange(key, 0, 49, withscores=True)
-    names = redis_client.hmget("user:names", [uid for uid, _ in raw])
+    # HMGET 至少要一个 field，空榜时直接跳过，否则 Redis 报 wrong number of arguments
+    names = redis_client.hmget("user:names", [uid for uid, _ in raw]) if raw else []
     top = [
         {"user_id": int(uid), "username": name or f"user:{uid}", "score": int(score)}
         for (uid, score), name in zip(raw, names)
@@ -225,6 +226,37 @@ def leaderboard(db: Session = Depends(get_db), user_id: int | None = None):
         rank = redis_client.zrevrank(key, user_id)
         my_rank = rank + 1 if rank is not None else None
     return {"season_id": season.season_id, "top": top, "my_rank": my_rank}
+
+
+class SeasonResetRequest(BaseModel):
+    season_name: str = Field(min_length=1, max_length=64)
+
+
+@app.post("/seasons/reset", status_code=201)
+def reset_season(req: SeasonResetRequest, db: Session = Depends(get_db)):
+    old = db.scalars(select(Season).where(Season.status == "active")).first()
+    if old is not None:
+        old.status = "closed"
+    season = Season(season_name=req.season_name)
+    db.add(season)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="season_name taken")
+    db.refresh(season)
+
+    # Redis 清理同样置于提交之后：提交失败时不能已经把旧榜删掉
+    if old is not None:
+        redis_client.delete(f"season:{old.season_id}:board")
+    for key in redis_client.scan_iter(match="pity:*", count=100):
+        redis_client.delete(key)
+
+    return {
+        "season_id": season.season_id,
+        "season_name": season.season_name,
+        "closed_season_id": old.season_id if old is not None else None,
+    }
 
 
 # 静态挂载必须放在所有路由之后，否则 "/" 会吞掉 /health 等 API 路径

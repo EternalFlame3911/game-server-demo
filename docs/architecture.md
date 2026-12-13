@@ -134,12 +134,20 @@ CREATE TABLE battle_results (
 ### GET /leaderboard
 - 入参(query)：user_id 可选（查自己排名）
 - 200：`{"season_id": int, "top": [{"user_id","username","score"}...≤50], "my_rank": int|null}`
-- 副作用：先查 DB 取 active season，再只读 Redis；ZREVRANGE WITHSCORES 0 49 取 Top50，ZREVRANK 取排名（+1 转为 1-based，未上榜为 null），username 用 HMGET 一次批量回填（避免 50 次 HGET 往返）
+- 副作用：先查 DB 取 active season，再只读 Redis；ZREVRANGE WITHSCORES 0 49 取 Top50，ZREVRANK 取排名（+1 转为 1-based，未上榜为 null），username 用 HMGET 一次批量回填（避免 50 次 HGET 往返）；空榜时跳过 HMGET——该命令至少需要一个 field，否则报 wrong number of arguments
+- 榜上只有胜者：`/battle` 仅对 winner 执行 ZINCRBY，败者与平局不写榜，因此从未胜出的用户既不在 `top` 里、`my_rank` 也为 null
 
 ### GET /cards
 - 入参：无
 - 200：`{"cards": [{"card_id","card_name","rarity","power","weight"}...], "source": "cache"|"db"}`
 - 副作用：读 Redis `cards:pool:v1`；未命中回源 SELECT cards 并 SETEX 回填
+
+### POST /seasons/reset
+- 入参(body)：season_name str 1..64
+- 201：`{"season_id": int, "season_name": str, "closed_season_id": int|null}`
+- 409：season_name 已存在（UNIQUE `uk_season_name`）
+- 副作用：旧 active 赛季置 closed；INSERT 新赛季；提交后 DEL 旧赛季排行榜 ZSET、SCAN 删除全部 `pity:*`
+- 事务：MySQL 单事务（改旧 + 插新）；Redis 清理置于提交之后，避免提交失败却已删榜
 
 ## 缓存设计
 | 对象 | key | TTL | 写入时机 | 失效时机 | 未命中回源 |
@@ -152,7 +160,20 @@ CREATE TABLE battle_results (
 一致性策略：cache-aside，**先更 DB 再 DEL 缓存**。先删缓存再更 DB 会在并发读时把旧值回填；直接更新缓存在并发写时留脏值。TTL 3600 兜底防永久脏，卡池静态故长 TTL 命中率高。
 
 排行榜用 ZSET 而非 MySQL `ORDER BY`：ZSET 插入 O(logN)、取 Top K O(logN+K)；MySQL 实时全表排序 O(N logN) 且随数据量线性恶化。
-保底计数用 INCR 而非"读-改-写"：INCR 单命令原子，并发抽卡不丢更新；读-改-写在两请求交错时会覆盖彼此计数。
+保底计数用 INCRBY 而非覆盖写 SET：INCRBY 单命令原子递增，不会抹掉并发请求写入的增量；SET 是覆盖写，两请求交错时后写者会用自己算出的旧值覆盖前者。
+
+缓存收益实测：`python -m app.bench_cache`（数据访问层 MySQL SELECT vs Redis GET+反序列化各 200 次；HTTP `/cards` 未命中/命中各 20 次，未命中每轮先 DEL 且 DEL 不计入耗时）。一次完整运行的结果：
+
+| 层 | 路径 | avg | p50 | p95 |
+|---|---|---|---|---|
+| 数据访问 | MySQL `SELECT cards` | 0.726ms | 0.516ms | 0.844ms |
+| 数据访问 | Redis `GET` + `json.loads` | 0.254ms | 0.136ms | 0.229ms |
+| HTTP | `/cards` 未命中（回源 DB + SETEX） | 3.525ms | 2.233ms | 6.286ms |
+| HTTP | `/cards` 命中 | 1.386ms | 1.307ms | 1.854ms |
+
+数据访问层 2.9x，HTTP 层 2.54x。测量条件与偏差来源：`cards` 仅 9 行（MySQL 侧被低估，行数增长后差距会拉大）；Redis 在 WSL2，每次往返跨 NAT 一跳（Redis 侧被高估）；HTTP 层收益被框架固定开销稀释，故低于数据访问层；重复运行数据访问层加速比在 2.9x~4.1x 间波动，p95 受单次抖动影响明显。脚本返回体带 `"source"` 字段用于自证：未命中轮全部为 `db`、命中轮全部为 `cache`，否则说明有请求走了非预期路径。
+
+项目数据使用独立逻辑库（`.env` 的 `REDIS_DB`），与同一 Redis 实例上的其他数据隔离；`SCAN` 类清理（如赛季重置删 `pity:*`）只在项目库内进行。
 
 ## 关键设计点
 1. 抽卡单事务：扣资源、写 user_cards、写 gacha_logs 三步同生共死，中途异常整体回滚；Redis 写在 DB 提交之后（Redis 不参与 MySQL 事务）
@@ -169,3 +190,4 @@ uvicorn app.main:app --reload       # 仓库根目录执行
 ```
 - 静态页：http://127.0.0.1:8000
 - Swagger 文档：http://127.0.0.1:8000/docs
+- 性能测量用不带 `--reload` 的进程（`uvicorn app.main:app`）：`--reload` 会因目录内文件改动重启服务，中断测量请求
