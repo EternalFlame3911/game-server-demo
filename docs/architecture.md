@@ -49,7 +49,7 @@ CREATE TABLE user_cards (
     card_id     BIGINT   NOT NULL,
     acquired_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (id),                               -- 方案 B：每次获得插一行，自增主键
-    KEY idx_user (user_id),                         -- 服务 GET /cards/me 按用户查持有
+    KEY idx_user_card (user_id, card_id),           -- 服务 GET /cards/me：user_id 过滤 + card_id 分组免临时表，COUNT(id) 走覆盖索引
     FOREIGN KEY (user_id) REFERENCES users(user_id),
     FOREIGN KEY (card_id) REFERENCES cards(card_id)
 );
@@ -182,8 +182,38 @@ CREATE TABLE battle_results (
 3. 保底计数用 INCRBY 而非覆盖写 SET：INCRBY 单命令原子，不会覆盖并发请求的增量；事实源为 gacha_logs——Redis 故障/丢失时按 user 聚合 gacha_logs 重算 pity，故保底不丢
 4. 硬保底：`pity` 达阈值（`PITY_THRESHOLD`）的那一抽强制从最高稀有度池中随机，计数归零；阈值取低值便于观测触发
 5. 已知局限：请求内先 GET `pity` 再于提交后 INCRBY，属"读-算-写"分离；同一用户并发抽卡时保底可能晚触发。修法为 Lua 脚本或 WATCH/MULTI 把检查与递增打包为原子操作
-6. 资源扣减用条件式原子 UPDATE：`UPDATE users SET resource = resource - :n WHERE user_id = :id AND resource >= :n` 后判 `rowcount`。Python 侧 `user.resource -= n` 是"读-算-写"：并发请求各自读到同一余额、各自算出同一结果、各自写回绝对值，后写者覆盖前写者，表现为发了卡却少扣资源（实测 5 个并发单抽、余额 10，扣减后仍为 9，发出 4 张卡）。判定条件写进 WHERE 后，扣减与校验由 InnoDB 在持行锁期间一次完成，并发下要么按序扣减成功，要么 `rowcount=0` 返回 400
+6. 资源扣减用条件式原子 UPDATE：`UPDATE users SET resource = resource - :n WHERE user_id = :id AND resource >= :n` 后判 `rowcount`。Python 侧 `user.resource -= n` 是"读-算-写"：并发请求各自读到同一余额、各自算出同一结果、各自写回绝对值，后写者覆盖前写者，表现为发了卡却少扣资源。判定条件写进 WHERE 后，扣减与校验由 InnoDB 在持行锁期间一次完成，并发下要么按序扣减成功，要么 `rowcount=0` 返回 400
+   - 实测对照（5 个并发请求用 `threading.Barrier` 对齐起跑）：修复前，余额 10 的单抽场景发出 4 张卡而余额只降到 9，三个响应返回同一个 `resource_left=9`；十连场景另伴随 `(1213, Deadlock found)` 与 500。修复后，单抽场景 `resource_left` 为 9/8/7/6/5 各一次、余额 5、发卡 5；余额 3 时 3 成功 2 拒绝、余额停在 0 不为负；十连争抢 1 成功 4 拒绝、无死锁
 7. 该 UPDATE 同时是事务的第一个写操作，锁获取顺序因此全局统一为 `users`(X) → `user_cards` → `gacha_logs`。修改前 ORM 在 `commit()` 时刷出语句，实际顺序是先插子表再 UPDATE 父表：子表 INSERT 的外键检查会在父行 `users` 上加 S 锁，随后父表 UPDATE 要 X 锁，两个并发事务各持 S 各等 X 即成环，InnoDB 回滚其一，报 `(1213, 'Deadlock found when trying to get lock')` 并冒泡成 500。`SHOW ENGINE INNODB STATUS` 的 LATEST DETECTED DEADLOCK 段可直接读到"双方均 hold `index PRIMARY of users` lock mode S、waiting lock_mode X"
+8. 已知局限：Redis 不可达时 `/gacha`、`/cards`、`/leaderboard` 阻塞在客户端超时与重试上（`socket_connect_timeout=3`，4 次尝试约 12s），表现为长时间无响应而非快速失败，客户端先超时。修法为压缩超时并快速失败，或按保底事实源 `gacha_logs` 回源重算 pity，使 Redis 故障时抽卡仍可用（只损失缓存与榜单）
+
+## 查询计划
+`EXPLAIN` 取证，数据量：`cards` 9 行、`user_cards` 93 行、`gacha_logs` 93 行。
+
+| 查询 | 命中索引 | type | Extra | 结论 |
+|---|---|---|---|---|
+| `gacha_logs WHERE user_id=? ORDER BY created_at DESC LIMIT 20` | `idx_user_time` | ref | `Backward index scan` | 复合索引同时服务过滤与排序，无 `Using filesort`；DESC 由反向扫描完成 |
+| `users WHERE username=?` | `uk_username` | const | `Using index` | 唯一索引等值命中，直接定位一行 |
+| `user_cards WHERE user_id=? GROUP BY card_id`（`idx_user` 时期） | `idx_user` | ref | `Using temporary` | 索引只给出 `user_id` 的顺序，分组要建临时表 |
+| 同上（改 `idx_user_card(user_id, card_id)` 后） | `idx_user_card` | ref | `Using index` | 分组顺序取自索引第二列，且计数所需列全在索引内 → 覆盖扫描，临时表消失 |
+| `/cards/me` 的 JOIN + GROUP BY（`idx_user` 时期） | `uc` 走 `card_id` | ref | `Using where`，rows 11，`filtered: 90.29` | `user_id` 是取行之后再过滤 |
+| 同上（改索引后） | `uc` 走 `idx_user_card`，`key_len: 16` | ref | `Using index`，rows 7，`filtered: 100` | `ref: const, c.card_id` 表示两列都用上：`user_id` 由常量定位、`card_id` 由连接键定位；`key_len` 16 = 两个 BIGINT，证明不是只用最左前缀 |
+
+两点判读：
+- JOIN 查询仍以 `cards` 为驱动表（`type: ALL`，9 行）并保留 `Using temporary`。这是成本选择而非索引失效：卡池是常量级小表，全扫比走索引再回表便宜；该临时表规模由分组基数（卡池 9 行）决定，不随 `user_cards` 增长而恶化。`user_cards` 涨到优化器估算成本翻转时，驱动表会变为 `uc`
+- 若要连这个临时表也消掉，可先在子查询里按 `uc.card_id` 聚合、再 JOIN `cards` 取名字（`card_id` 唯一，分组等价）；当前收益不抵可读性损失，未采用
+
+索引变更需两处同步：`app/models.py` 供新库 `create_all`；已存在的库执行 `ALTER TABLE user_cards ADD INDEX idx_user_card (user_id, card_id), DROP INDEX idx_user`——`create_all` 不会修改已有表。`idx_user` 可删是因为复合索引的最左前缀已覆盖其全部用途。
+
+## 测试
+在仓库根目录运行 `pytest -q`（`pytest.ini` 设了 `pythonpath = .` 与 `testpaths = tests`，因此不必用 `python -m pytest` 借 CWD 补 sys.path）。
+
+`tests/test_gacha.py` 覆盖 `app/gacha.py` 的两个纯函数，不依赖 `.env`、MySQL、Redis，clone 后即可运行：
+- 概率：卡池权重合计 1000，按稀有度为 2%/18%/80%；固定 `random.seed` 后抽 20 万次，实测 2.001%/18.083%/79.916%。单卡断言用 5 倍标准差容差 `5*sqrt(p(1-p)/n)`——随机抖动不会误报，而权重失效（等权重时单卡约 11%）必被抓到
+- 抽样：有放回（一批 10 抽内可重复），权重 0 的卡永不出现
+- 保底：计数达阈值的那一抽强制从最高稀有度池随机且计数归零；未达阈值原样返回并累计；触发后同批残留计数继续累计（接口据此 DEL 后 INCRBY 残留值）；同一批内可多次触发（阈值 3、起始计数 2 时，10 抽在第 1/4/7/10 抽各触发一次）
+
+当前 9 个用例全部通过。接口层测试（`fastapi.testclient` + 独立测试库）待补。
 
 ## 启动步骤
 ```bash

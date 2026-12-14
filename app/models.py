@@ -33,7 +33,7 @@ class UserCard(Base):
     user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.user_id"), nullable=False)
     card_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("cards.card_id"), nullable=False)
     acquired_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, server_default=func.now())
-    __table_args__ = (Index("idx_user", "user_id"),)
+    __table_args__ = (Index("idx_user_card", "user_id", "card_id"),)
 
 
 class GachaLog(Base):
