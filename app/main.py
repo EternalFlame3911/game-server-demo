@@ -55,6 +55,20 @@ class GachaRequest(BaseModel):
     count: Literal[1, 10]
 
 
+@app.get("/users/{user_id}")
+def get_user(user_id: int, db: Session = Depends(get_db)):
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="user not found")
+    return {
+        "user_id": user.user_id,
+        "username": user.username,
+        "resource": user.resource,
+        "pity": int(redis_client.get(f"pity:{user.user_id}") or 0),
+        "created_at": user.created_at.isoformat(sep=" ", timespec="seconds"),
+    }
+
+
 @app.post("/gacha")
 def gacha(req: GachaRequest, db: Session = Depends(get_db)):
     user = db.get(User, req.user_id)

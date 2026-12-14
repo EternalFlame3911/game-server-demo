@@ -1,19 +1,414 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-    <meta charset="UTF-8">
-    <title>game-server-demo</title>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>赛季制卡牌模拟服务端</title>
+<style>
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+body { margin: 0; background: #14161a; color: #e6e6e6; font: 14px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif; }
+header { display: flex; align-items: center; gap: 12px; padding: 12px 20px; background: #1c1f26; border-bottom: 1px solid #2b2f38; flex-wrap: wrap; }
+h1 { font-size: 18px; margin: 0; }
+h2 { font-size: 15px; margin: 0 0 10px; color: #9fb3c8; }
+main { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; padding: 16px 20px; }
+section { background: #1a1d24; border: 1px solid #2b2f38; border-radius: 8px; padding: 14px; }
+button { background: #2d6cdf; border: 0; color: #fff; padding: 6px 12px; border-radius: 5px; cursor: pointer; }
+button:disabled { background: #3a3f4a; cursor: not-allowed; }
+button.ghost { background: #2b2f38; }
+button.danger { background: #b3402f; }
+input { background: #12141a; border: 1px solid #343a45; color: #e6e6e6; padding: 6px 8px; border-radius: 5px; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid #262a33; }
+th { color: #8b93a1; font-weight: 600; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+.pill { padding: 1px 8px; border-radius: 10px; background: #2b2f38; font-size: 12px; }
+.badge { font-size: 12px; padding: 1px 7px; border-radius: 9px; background: #24344d; color: #8ab4f8; }
+.r3 { color: #f0c419; }
+.r2 { color: #c084fc; }
+.r1 { color: #9aa4b2; }
+tr.pick { cursor: pointer; }
+tr.pick:hover { background: #232833; }
+tr.on { background: #24344d; }
+.small { color: #8b93a1; font-size: 12px; }
+#log { margin: 0 20px 20px; padding: 10px; background: #12141a; border: 1px solid #2b2f38; border-radius: 8px; max-height: 200px; overflow: auto; font-size: 12px; }
+#log div.err { color: #ff8f7a; }
+#log div.ok { color: #7ee081; }
+</style>
 </head>
 <body>
+<header>
     <h1>赛季制卡牌模拟服务端</h1>
-    <button id="btn">调用 /health</button>
-    <pre id="out"></pre>
-    <script>
-        document.getElementById("btn").onclick = async () => {
-            const res = await fetch("/health");
-            const data = await res.json();
-            document.getElementById("out").textContent = JSON.stringify(data);
-        };
-    </script>
+    <span id="health" class="pill">/health …</span>
+    <span id="me" class="pill">未载入用户</span>
+</header>
+<main>
+    <section>
+        <h2>用户</h2>
+        <div class="row">
+            <input id="reg-name" placeholder="用户名">
+            <input id="reg-pass" type="password" placeholder="密码（至少 8 位）">
+            <button id="btn-reg">注册</button>
+        </div>
+        <div class="row">
+            <input id="uid" placeholder="user_id" size="8">
+            <button id="btn-load" class="ghost">载入用户</button>
+            <button id="btn-logout" class="ghost">清除本地</button>
+        </div>
+        <div id="user-info" class="small">未载入用户</div>
+    </section>
+
+    <section>
+        <h2>抽卡</h2>
+        <div class="row">
+            <button id="btn-pull1">单抽</button>
+            <button id="btn-pull10">十连</button>
+            <span id="pity" class="pill">保底计数 -</span>
+        </div>
+        <div id="pull-result" class="small">尚未抽卡</div>
+    </section>
+
+    <section>
+        <h2>我的卡牌 <span class="small">点行选中，最多 6 张</span></h2>
+        <div class="row">
+            <span id="deck-me" class="pill">已选 0/6</span>
+            <button id="btn-cards" class="ghost">刷新</button>
+            <button id="btn-clear-me" class="ghost">清空</button>
+        </div>
+        <table>
+            <thead><tr><th>卡</th><th>稀有度</th><th>战力</th><th>张数</th></tr></thead>
+            <tbody id="tb-me"></tbody>
+        </table>
+    </section>
+
+    <section>
+        <h2>对战</h2>
+        <div class="row">
+            <input id="opp-id" placeholder="对手 user_id" size="8">
+            <button id="btn-opp" class="ghost">载入对手</button>
+            <span id="opp-info" class="small"></span>
+        </div>
+        <div class="row">
+            <span id="deck-opp" class="pill">对手已选 0/6</span>
+            <button id="btn-clear-opp" class="ghost">清空</button>
+        </div>
+        <table>
+            <thead><tr><th>卡</th><th>稀有度</th><th>战力</th><th>张数</th></tr></thead>
+            <tbody id="tb-opp"></tbody>
+        </table>
+        <div class="row">
+            <button id="btn-battle" disabled>开战</button>
+            <span id="battle-out" class="small"></span>
+        </div>
+    </section>
+
+    <section>
+        <h2>排行榜</h2>
+        <div class="row">
+            <span id="season" class="pill">赛季 -</span>
+            <span id="my-rank" class="pill">我的排名 -</span>
+            <button id="btn-board" class="ghost">刷新</button>
+        </div>
+        <table>
+            <thead><tr><th>#</th><th>用户</th><th>分数</th></tr></thead>
+            <tbody id="tb-board"></tbody>
+        </table>
+    </section>
+
+    <section>
+        <h2>卡池 <span id="pool-source" class="badge"></span></h2>
+        <div class="row">
+            <button id="btn-pool" class="ghost">刷新</button>
+            <span class="small">概率 = weight / 权重合计</span>
+        </div>
+        <table>
+            <thead><tr><th>卡</th><th>稀有度</th><th>战力</th><th>权重</th><th>概率</th></tr></thead>
+            <tbody id="tb-pool"></tbody>
+        </table>
+    </section>
+
+    <section>
+        <h2>赛季重置</h2>
+        <div class="row">
+            <input id="season-name" placeholder="新赛季名，如 S3">
+            <button id="btn-reset" class="danger">重置</button>
+        </div>
+        <div class="small">关闭当前赛季并创建新赛季，同时清空排行榜与全部保底计数；持卡与资源不受影响。</div>
+        <div id="reset-out" class="small"></div>
+    </section>
+</main>
+<pre id="log"></pre>
+<script>
+const $ = (id) => document.getElementById(id);
+const LS_KEY = "gsd.me";
+const MAX_DECK = 6;
+const state = { me: null, opp: null, cardsMe: [], cardsOpp: [], deckMe: new Set(), deckOpp: new Set() };
+
+// 用户名由他人注册、卡名来自数据库，任何插入 innerHTML 的服务端值都要转义
+function esc(v) {
+    return String(v).replace(/[&<>"']/g, (c) => (
+        { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+    ));
+}
+const stars = (r) => "★".repeat(r);
+
+function log(msg, cls) {
+    const line = document.createElement("div");
+    if (cls) line.className = cls;
+    line.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+    $("log").prepend(line);
+}
+
+async function api(path, options) {
+    const res = await fetch(path, options);
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = { detail: text }; }
+    if (!res.ok) {
+        let detail = res.statusText;
+        if (data && data.detail) {
+            detail = Array.isArray(data.detail)
+                ? data.detail.map((d) => `${(d.loc || []).join(".")}: ${d.msg}`).join("; ")
+                : String(data.detail);
+        }
+        throw new Error(`${res.status} ${detail}`);
+    }
+    return data;
+}
+const post = (path, body) => api(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+});
+async function run(fn) {
+    try { await fn(); } catch (e) { log(e.message || String(e), "err"); }
+}
+function requireMe() {
+    if (!state.me) throw new Error("先注册或用 user_id 载入一个用户");
+    return state.me;
+}
+
+function renderMe() {
+    if (!state.me) {
+        $("me").textContent = "未载入用户";
+        $("user-info").textContent = "未载入用户";
+        $("pity").textContent = "保底计数 -";
+        return;
+    }
+    const u = state.me;
+    $("me").textContent = `${u.username} (#${u.user_id})｜资源 ${u.resource}`;
+    $("pity").textContent = `保底计数 ${u.pity}`;
+    $("user-info").innerHTML =
+        `user_id ${esc(u.user_id)}｜用户名 ${esc(u.username)}｜资源 <b>${esc(u.resource)}</b>｜保底 ${esc(u.pity)}｜注册于 ${esc(u.created_at)}`;
+}
+
+function renderCardTable(tbodyId, cards, selected, side) {
+    const tb = $(tbodyId);
+    tb.innerHTML = "";
+    if (!cards.length) {
+        tb.innerHTML = '<tr><td colspan="4" class="small">没有卡牌</td></tr>';
+        return;
+    }
+    for (const c of cards) {
+        const tr = document.createElement("tr");
+        tr.className = "pick" + (selected.has(c.card_id) ? " on" : "");
+        tr.innerHTML = `<td>${esc(c.card_name)}</td><td class="r${esc(c.rarity)}">${stars(c.rarity)}</td>` +
+            `<td>${esc(c.power)}</td><td>${esc(c.count)}</td>`;
+        tr.onclick = () => toggle(side, c.card_id);
+        tb.appendChild(tr);
+    }
+}
+
+function renderDeckCount() {
+    $("deck-me").textContent = `已选 ${state.deckMe.size}/${MAX_DECK}`;
+    $("deck-opp").textContent = `对手已选 ${state.deckOpp.size}/${MAX_DECK}`;
+    $("btn-battle").disabled =
+        !(state.me && state.opp && state.deckMe.size && state.deckOpp.size
+            && state.deckMe.size <= MAX_DECK && state.deckOpp.size <= MAX_DECK);
+}
+
+function toggle(side, cardId) {
+    const sel = side === "me" ? state.deckMe : state.deckOpp;
+    if (sel.has(cardId)) sel.delete(cardId);
+    else if (sel.size >= MAX_DECK) { log(`卡组最多 ${MAX_DECK} 张`, "err"); return; }
+    else sel.add(cardId);
+    if (side === "me") renderCardTable("tb-me", state.cardsMe, sel, side);
+    else renderCardTable("tb-opp", state.cardsOpp, sel, side);
+    renderDeckCount();
+}
+
+async function loadUser(id, silent) {
+    const u = await api(`/users/${id}`);
+    state.me = u;
+    localStorage.setItem(LS_KEY, String(u.user_id));
+    renderMe();
+    await loadMyCards();
+    await loadBoard();
+    if (!silent) log(`已载入 ${u.username} (#${u.user_id})，资源 ${u.resource}`, "ok");
+}
+
+async function loadMyCards() {
+    if (!state.me) return;
+    const data = await api(`/cards/me?user_id=${state.me.user_id}`);
+    state.cardsMe = data.cards;
+    const owned = new Set(data.cards.map((c) => c.card_id));
+    state.deckMe = new Set([...state.deckMe].filter((id) => owned.has(id)));
+    renderCardTable("tb-me", data.cards, state.deckMe, "me");
+    renderDeckCount();
+}
+
+async function register() {
+    const username = $("reg-name").value.trim();
+    const password = $("reg-pass").value;
+    if (!username) throw new Error("用户名不能为空");
+    if (password.length < 8) throw new Error("密码至少 8 位");
+    const data = await post("/register", { username, password });
+    $("reg-name").value = "";
+    $("reg-pass").value = "";
+    log(`注册成功：${data.username} (#${data.user_id})`, "ok");
+    await loadUser(data.user_id, true);
+}
+
+async function pull(count) {
+    const me = requireMe();
+    const data = await post("/gacha", { user_id: me.user_id, count });
+    me.resource = data.resource_left;
+    renderMe();
+    $("pity").textContent = `保底计数 ${data.pity}`;
+    $("pull-result").innerHTML = data.cards
+        .map((c) => `<span class="pill r${esc(c.rarity)}">${esc(c.card_name)} ${stars(c.rarity)}</span>`)
+        .join(" ");
+    log(`${count} 抽：${data.cards.map((c) => c.card_name).join("、")}｜余 ${data.resource_left}｜pity ${data.pity}`, "ok");
+    await loadMyCards();
+}
+
+async function loadOpp() {
+    const id = Number($("opp-id").value);
+    if (!id) throw new Error("填对手的 user_id");
+    const u = await api(`/users/${id}`);
+    if (state.me && u.user_id === state.me.user_id) throw new Error("不能和自己对战");
+    state.opp = u;
+    state.deckOpp = new Set();
+    $("opp-info").textContent = `${u.username} (#${u.user_id})｜资源 ${u.resource}`;
+    const data = await api(`/cards/me?user_id=${u.user_id}`);
+    state.cardsOpp = data.cards;
+    renderCardTable("tb-opp", data.cards, state.deckOpp, "opp");
+    renderDeckCount();
+    log(`已载入对手 ${u.username} (#${u.user_id})，持卡 ${data.cards.length} 种`, "ok");
+}
+
+async function battle() {
+    const me = requireMe();
+    if (!state.opp) throw new Error("先载入对手");
+    const body = {
+        user_a_id: me.user_id,
+        user_b_id: state.opp.user_id,
+        deck_a: [...state.deckMe],
+        deck_b: [...state.deckOpp],
+    };
+    const data = await post("/battle", body);
+    const who = data.winner_id === null ? "平局"
+        : data.winner_id === me.user_id ? `${me.username} 胜`
+        : `${state.opp.username} 胜`;
+    $("battle-out").textContent = `battle #${data.battle_id}：${who}，+${data.score_delta}`;
+    log(`对战 ${body.user_a_id} vs ${body.user_b_id}｜卡组 ${body.deck_a.join("+")} / ${body.deck_b.join("+")}｜${who} +${data.score_delta}`, "ok");
+    await loadBoard();
+}
+
+async function loadBoard() {
+    const data = await api(`/leaderboard${state.me ? `?user_id=${state.me.user_id}` : ""}`);
+    $("season").textContent = `赛季 #${data.season_id}`;
+    $("my-rank").textContent = data.my_rank ? `我的排名 ${data.my_rank}` : "我的排名 未上榜";
+    const tb = $("tb-board");
+    tb.innerHTML = "";
+    if (!data.top.length) {
+        tb.innerHTML = '<tr><td colspan="3" class="small">榜单为空，先打一场</td></tr>';
+        return;
+    }
+    data.top.forEach((r, i) => {
+        const tr = document.createElement("tr");
+        if (state.me && r.user_id === state.me.user_id) tr.className = "on";
+        tr.innerHTML = `<td>${i + 1}</td><td>${esc(r.username)} <span class="small">#${esc(r.user_id)}</span></td><td>${esc(r.score)}</td>`;
+        tb.appendChild(tr);
+    });
+}
+
+async function loadPool() {
+    const data = await api("/cards");
+    $("pool-source").textContent = data.source === "cache" ? "来自缓存" : "回源数据库";
+    const total = data.cards.reduce((s, c) => s + c.weight, 0);
+    const tb = $("tb-pool");
+    tb.innerHTML = "";
+    for (const c of data.cards) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td>${esc(c.card_name)}</td><td class="r${esc(c.rarity)}">${stars(c.rarity)}</td>` +
+            `<td>${esc(c.power)}</td><td>${esc(c.weight)}</td><td>${(c.weight / total * 100).toFixed(1)}%</td>`;
+        tb.appendChild(tr);
+    }
+    log(`卡池 ${data.cards.length} 张，权重合计 ${total}，来源 ${data.source}`, "ok");
+}
+
+async function resetSeason() {
+    const name = $("season-name").value.trim();
+    if (!name) throw new Error("赛季名不能为空");
+    if (!window.confirm(`重置为赛季「${name}」？当前排行榜与全部保底计数会被清空。`)) return;
+    const data = await post("/seasons/reset", { season_name: name });
+    $("reset-out").textContent =
+        `新赛季 #${data.season_id}（${data.season_name}），已关闭 #${data.closed_season_id === null ? "无" : data.closed_season_id}`;
+    $("season-name").value = "";
+    state.deckMe = new Set();
+    state.deckOpp = new Set();
+    log(`赛季重置：${data.season_name} (#${data.season_id})`, "ok");
+    if (state.me) await loadUser(state.me.user_id, true);
+    else await loadBoard();
+}
+
+function bind() {
+    $("btn-reg").onclick = () => run(register);
+    $("btn-load").onclick = () => run(async () => {
+        const id = Number($("uid").value);
+        if (!id) throw new Error("填 user_id");
+        await loadUser(id);
+    });
+    $("btn-logout").onclick = () => {
+        localStorage.removeItem(LS_KEY);
+        state.me = null;
+        state.deckMe = new Set();
+        state.cardsMe = [];
+        renderMe();
+        renderCardTable("tb-me", [], state.deckMe, "me");
+        renderDeckCount();
+        log("已清除本地用户", "ok");
+    };
+    $("btn-pull1").onclick = () => run(() => pull(1));
+    $("btn-pull10").onclick = () => run(() => pull(10));
+    $("btn-cards").onclick = () => run(loadMyCards);
+    $("btn-clear-me").onclick = () => { state.deckMe = new Set(); renderCardTable("tb-me", state.cardsMe, state.deckMe, "me"); renderDeckCount(); };
+    $("btn-opp").onclick = () => run(loadOpp);
+    $("btn-clear-opp").onclick = () => { state.deckOpp = new Set(); renderCardTable("tb-opp", state.cardsOpp, state.deckOpp, "opp"); renderDeckCount(); };
+    $("btn-battle").onclick = () => run(battle);
+    $("btn-board").onclick = () => run(loadBoard);
+    $("btn-pool").onclick = () => run(loadPool);
+    $("btn-reset").onclick = () => run(resetSeason);
+}
+
+async function init() {
+    bind();
+    renderCardTable("tb-me", [], state.deckMe, "me");
+    renderCardTable("tb-opp", [], state.deckOpp, "opp");
+    renderDeckCount();
+    try {
+        const h = await api("/health");
+        $("health").textContent = `/health ${h.status}`;
+    } catch {
+        $("health").textContent = "/health 不可达";
+    }
+    await run(loadPool);
+    const saved = localStorage.getItem(LS_KEY);
+    if (saved) await run(() => loadUser(Number(saved), true));
+    else await run(loadBoard);
+}
+init();
+</script>
 </body>
 </html>

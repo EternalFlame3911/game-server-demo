@@ -110,6 +110,14 @@ CREATE TABLE battle_results (
 - 副作用：INSERT users（resource=1000；password=salt$sha256(salt+password)）；Redis HSET user:names user_id→username
 - 事务：单 INSERT，隐式
 
+### GET /users/{user_id}
+- 入参(path)：user_id int
+- 200：`{"user_id": int, "username": str, "resource": int, "pity": int, "created_at": "YYYY-MM-DD HH:MM:SS"}`
+- 404：user 不存在
+- 副作用：只读 MySQL 一行 + Redis `GET pity:{user_id}`（键缺失记 0）；不返回 `password`（盐与哈希都不出库）
+- 因此该接口同样依赖 Redis 可用（见关键设计点 8）。把保底计数放在这里返回，是为了让前端在载入用户、赛季重置后都能拿到服务端真值，而不是沿用上一个用户或上一次抽卡的残留显示
+- `created_at` 用 `isoformat(sep=" ", timespec="seconds")` 输出，避免 JSON 默认的 `T` 分隔符
+
 ### POST /gacha
 - 入参(body)：user_id int；count int ∈ {1,10}
 - 200：`{"user_id": int, "resource_left": int, "pity": int, "cards": [{"card_id","card_name","rarity"}...]}`
@@ -214,6 +222,15 @@ CREATE TABLE battle_results (
 - 保底：计数达阈值的那一抽强制从最高稀有度池随机且计数归零；未达阈值原样返回并累计；触发后同批残留计数继续累计（接口据此 DEL 后 INCRBY 残留值）；同一批内可多次触发（阈值 3、起始计数 2 时，10 抽在第 1/4/7/10 抽各触发一次）
 
 当前 9 个用例全部通过。接口层测试（`fastapi.testclient` + 独立测试库）待补。
+
+## 前端
+`web/index.html` 单文件，无构建步骤、无外部依赖（不引 CDN，离线可用），由 `StaticFiles` 挂载在 `/`——挂载必须晚于所有 API 路由，否则 `/` 会吞掉 `/health` 等路径。
+
+- 演示回路：注册 → 载入用户（`GET /users/{id}`，`user_id` 存 `localStorage`，刷新页面自动恢复）→ 抽卡（单抽/十连，显示保底计数）→ 我的卡牌点行组队（≤6 张）→ 载入对手并组队 → 开战 → 排行榜；另有卡池表（显示本次来源是 cache 还是 db）与赛季重置（`confirm()` 二次确认）
+- 保底计数一律取服务端值：载入用户时来自 `GET /users/{id}` 的 `pity`，抽卡后来自 `/gacha` 响应的 `pity`，赛季重置后重新载入用户（该接口会 DEL 全部 `pity:*`）。不在前端自行推算，避免切换用户或重置后显示上一次的残留值
+- 服务端返回值插入 `innerHTML` 前一律经 `esc()` 转义：用户名可由任意人注册、卡名来自数据库，都属不可信输入，不转义即存储型 XSS；日志区与纯文本区域用 `textContent`
+- 前端在不满足条件时禁用按钮（未载入用户、卡组为空、超过 6 张）只是体验层，服务端仍是最终裁决：卡组长度越界 422、重复卡或含未持有卡 400
+- 错误展示：非 2xx 解析 `detail`；422 的 `detail` 是数组，按 `loc: msg` 拼接显示，便于看出哪个字段不合法
 
 ## 启动步骤
 ```bash
